@@ -2,7 +2,7 @@
 
 ## What Was Fixed
 
-Two bugs were identified and fixed in branch `fixed_exactly_once_in_pr_5472`.
+Three bugs were identified and fixed in branch `fixed_exactly_once_in_pr_5472`.
 
 ### Bug 1 — `firstCommit` flag in `DeltaGlobalCommitter`
 
@@ -35,6 +35,37 @@ for `appId`. A fresh `appId` means `txnVersion(freshAppId) == -1 < 0`, which cau
 `connectors/flink/src/main/java/io/delta/flink/sink/internal/writer/DeltaWriter.java`
 
 ---
+
+### Bug 3 — Over-aggressive deduplication in `DeltaGlobalCommitter` (at-least-once)
+
+**Old code:** `deduplicateFiles()` removed any `AddFile` whose path appeared anywhere in the Delta
+log since `txnVersion`, regardless of which `appId` committed it. A concurrent writer (different
+`appId`) writing a file with the same path would cause our own file to be silently dropped from
+the commit — an at-least-once violation.
+
+**Fix:** `deduplicateFiles()` now accepts an `appId` parameter and only removes files from the
+commit map when the Delta Log version being scanned contains a `SetTransaction` matching **our
+own `appId`**. Versions committed by other writers are skipped entirely.
+
+**Location:** `connectors/flink/src/main/java/io/delta/flink/sink/internal/committer/DeltaGlobalCommitter.java`
+
+---
+
+## Investigated but NOT Bugs
+
+The following items were investigated during this work and confirmed to be correct:
+
+- **Inactive bucket removal in `DeltaWriter.prepareCommit()`:** `isActive()` returns `true` when
+  `deltaInProgressPart != null || pendingFiles.size() > 0`. A bucket is only removed when it is
+  completely empty — no in-progress file and no pending files. No data can be lost.
+
+- **`createWriter()` uses empty state:** `createWriter()` is only called on a fresh job start
+  (no prior checkpoint). Flink calls `restoreWriter()` instead on recovery, which correctly
+  receives the restored states. This is the intended Flink 2.0 `SupportsWriterState` contract.
+
+- **`checkpointId` from `context.getRestoredCheckpointId().orElse(1L)`:** This is the standard
+  Flink pattern. On fresh start it defaults to 1; on recovery it returns the actual checkpoint ID
+  that was restored from. No gap or correctness issue.
 
 ## Tests Written
 
