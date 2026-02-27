@@ -21,11 +21,13 @@ package io.delta.flink.sink.internal.committer;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 import io.delta.flink.sink.internal.DeltaSinkInternal;
 import io.delta.flink.sink.internal.committables.DeltaCommittable;
 import io.delta.flink.sink.internal.committables.DeltaGlobalCommittable;
+import io.delta.flink.sink.internal.writer.DeltaWriterBucketState;
 import io.delta.flink.sink.utils.DeltaSinkTestUtils;
 import io.delta.flink.utils.DeltaTestUtils;
 import org.apache.flink.api.connector.sink2.SupportsWriterState;
@@ -213,6 +215,292 @@ public class ExactlyOnceViolationTest {
             "Fix 2 verified: DeltaSinkInternal now implements SupportsWriterState<"
                 + "DeltaWriterBucketState> so that the writer appId is preserved across "
                 + "savepoint restores."
+        );
+    }
+
+    // =========================================================================
+    // Violation Test 3: fresh appId bypasses deduplication (Bug 2 root cause)
+    // =========================================================================
+
+    /**
+     * Demonstrates <em>why</em> Bug 2 is a real exactly-once violation.
+     *
+     * <p>When {@link DeltaSinkInternal} does not implement {@link SupportsWriterState}, Flink
+     * generates a <em>fresh</em> UUID for {@code appId} on every job recovery instead of
+     * restoring the one stored in the checkpoint. Because {@code txnVersion(freshAppId) == -1 < 0},
+     * {@link DeltaGlobalCommitter} takes the "normal run" code path and skips deduplication
+     * entirely. Already-committed files are therefore written into a new Delta table version,
+     * violating the exactly-once guarantee.
+     *
+     * <p>This test <b>passes</b> because the violation IS observable: the Delta table version
+     * advances after the second commit. It serves as evidence that the vulnerability is real and
+     * that {@link SupportsWriterState} is required to prevent it in production.
+     */
+    @Test
+    public void testFreshAppIdBypassesDeduplication_demonstratesExactlyOnceViolation()
+            throws Exception {
+        // GIVEN: original run committed files under TEST_APP_ID.
+        DeltaTestUtils.initTestForNonPartitionedTable(tablePath.getPath());
+        DeltaLog deltaLog = DeltaLog.forTable(DeltaTestUtils.getHadoopConf(), tablePath.getPath());
+
+        List<DeltaCommittable> originalCommittables =
+            DeltaSinkTestUtils.getListOfDeltaCommittables(3, 1L);
+        List<DeltaGlobalCommittable> originalGlobal =
+            DeltaSinkTestUtils.getListOfDeltaGlobalCommittables(originalCommittables);
+
+        getTestGlobalCommitter(DeltaSinkTestUtils.TEST_ROW_TYPE)
+            .commit(DeltaSinkTestUtils.globalCommittablesToCommitRequests(originalGlobal));
+        deltaLog.update();
+        long versionAfterOriginalRun = deltaLog.snapshot().getVersion();
+        assertTrue(versionAfterOriginalRun >= 0,
+            "Pre-condition: original run must have produced at least one Delta version.");
+
+        // WHEN: recovery uses a FRESH appId — simulating what happens when SupportsWriterState is
+        // NOT implemented (Bug 2). Flink generates a new UUID instead of restoring the stored one.
+        String freshAppId = UUID.randomUUID().toString();
+        List<DeltaCommittable> recoveryCommittables = new ArrayList<>();
+        for (DeltaCommittable original : originalCommittables) {
+            recoveryCommittables.add(new DeltaCommittable(
+                original.getDeltaPendingFile(), freshAppId, original.getCheckpointId()));
+        }
+        List<DeltaGlobalCommittable> recoveryGlobal =
+            DeltaSinkTestUtils.getListOfDeltaGlobalCommittables(recoveryCommittables);
+
+        getTestGlobalCommitter(DeltaSinkTestUtils.TEST_ROW_TYPE)
+            .commit(DeltaSinkTestUtils.globalCommittablesToCommitRequests(recoveryGlobal));
+        deltaLog.update();
+
+        // THEN: exactly-once is VIOLATED — the Delta table version advanced because
+        // txnVersion(freshAppId) == -1 < 0 caused deduplication to be skipped and the
+        // already-committed files were written into a new Delta version.
+        long versionAfterFreshAppIdCommit = deltaLog.snapshot().getVersion();
+        assertTrue(
+            versionAfterFreshAppIdCommit > versionAfterOriginalRun,
+            "Bug 2 violation confirmed: a fresh appId (txnVersion == -1) bypasses deduplication "
+                + "and causes the already-committed files to be re-committed. "
+                + "The SupportsWriterState fix prevents this in production by preserving the "
+                + "original appId across checkpoint restores."
+        );
+
+        // Confirm that files appear in MORE THAN ONE Delta Log version (the duplicate).
+        List<String> filePaths = originalCommittables.stream()
+            .map(c -> c.getDeltaPendingFile().toAddFile().getPath())
+            .collect(Collectors.toList());
+
+        List<VersionLog> allVersionLogs = new ArrayList<>();
+        deltaLog.getChanges(0, true).forEachRemaining(allVersionLogs::add);
+
+        long versionsContainingFiles = allVersionLogs.stream()
+            .filter(vl -> vl.getActions().stream()
+                .filter(a -> a instanceof AddFile)
+                .map(a -> ((AddFile) a).getPath())
+                .anyMatch(filePaths::contains))
+            .count();
+
+        assertTrue(
+            versionsContainingFiles > 1,
+            "Exactly-once violated: the same file paths appear in more than one Delta Log "
+                + "version (" + versionsContainingFiles + " versions found). "
+                + "This is the exact duplication that SupportsWriterState prevents."
+        );
+    }
+
+    // =========================================================================
+    // Violation Test 4: N > 2 recovery commits on the same committer instance
+    // =========================================================================
+
+    /**
+     * Extends Bug 1's regression scenario to <em>N = 5</em> consecutive {@code commit()} calls
+     * on the same recovery committer instance.
+     *
+     * <p>Before the fix, the {@code firstCommit} flag was set to {@code false} after the first
+     * {@code commit()} call, permanently disabling deduplication for all subsequent calls.
+     * Only the <em>second</em> call needed to bypass the guard to cause a violation; the fix must
+     * hold for every subsequent call as well.
+     *
+     * <p>This test asserts that every one of the N calls is fully deduplicated and that the Delta
+     * table version never advances beyond the version created by the original run.
+     */
+    @Test
+    public void testManyRecoveryCommitsOnSameInstance_allDeduplicated() throws Exception {
+        // GIVEN
+        DeltaTestUtils.initTestForNonPartitionedTable(tablePath.getPath());
+        DeltaLog deltaLog = DeltaLog.forTable(DeltaTestUtils.getHadoopConf(), tablePath.getPath());
+
+        List<DeltaCommittable> committables =
+            DeltaSinkTestUtils.getListOfDeltaCommittables(2, 1L);
+        List<DeltaGlobalCommittable> globalCommittables =
+            DeltaSinkTestUtils.getListOfDeltaGlobalCommittables(committables);
+
+        // Original run
+        getTestGlobalCommitter(DeltaSinkTestUtils.TEST_ROW_TYPE)
+            .commit(DeltaSinkTestUtils.globalCommittablesToCommitRequests(globalCommittables));
+        deltaLog.update();
+        long versionAfterOriginalRun = deltaLog.snapshot().getVersion();
+
+        // WHEN: N recovery commit() calls on the SAME committer instance.
+        // The firstCommit flag (now removed) would have set to false after the 1st call,
+        // meaning calls 2-N all bypassed deduplication in the old (buggy) code.
+        final int N = 5;
+        DeltaGlobalCommitter recoveryCommitter =
+            getTestGlobalCommitter(DeltaSinkTestUtils.TEST_ROW_TYPE);
+
+        for (int i = 1; i <= N; i++) {
+            recoveryCommitter.commit(
+                DeltaSinkTestUtils.globalCommittablesToCommitRequests(globalCommittables));
+            deltaLog.update();
+
+            // THEN: the Delta table version must NOT advance after any of the N calls.
+            assertEquals(
+                versionAfterOriginalRun,
+                deltaLog.snapshot().getVersion(),
+                "Recovery commit #" + i + "/" + N + " must be fully deduplicated: "
+                    + "the Delta table version must not advance past " + versionAfterOriginalRun
+                    + ". With the firstCommit flag present, commit #2+ would bypass dedup."
+            );
+        }
+    }
+
+    // =========================================================================
+    // Violation Test 5: partial deduplication — new files committed, old filtered
+    // =========================================================================
+
+    /**
+     * Verifies <em>partial deduplication</em>: when recovery sends a mix of already-committed
+     * files (checkpoint 1) and new files (checkpoint 2), only the new files produce a new
+     * Delta table version. The already-committed files must NOT appear in any subsequent version.
+     *
+     * <p>This test guards against two symmetrical violations:
+     * <ol>
+     *   <li>If deduplication is skipped entirely (Bug 1 / Bug 2), checkpoint-1 files are
+     *       re-committed, creating a duplicate row violation.</li>
+     *   <li>If deduplication is overly aggressive (removes all files regardless of history),
+     *       checkpoint-2 files would be silently dropped, causing data loss — also an
+     *       exactly-once violation.</li>
+     * </ol>
+     */
+    @Test
+    public void testPartialDeduplication_newFilesCommitted_alreadyCommittedFilesFiltered()
+            throws Exception {
+        // GIVEN: original run commits checkpoint-1 files only.
+        DeltaTestUtils.initTestForNonPartitionedTable(tablePath.getPath());
+        DeltaLog deltaLog = DeltaLog.forTable(DeltaTestUtils.getHadoopConf(), tablePath.getPath());
+
+        List<DeltaCommittable> ckpt1 = DeltaSinkTestUtils.getListOfDeltaCommittables(2, 1L);
+        List<DeltaGlobalCommittable> ckpt1Global =
+            DeltaSinkTestUtils.getListOfDeltaGlobalCommittables(ckpt1);
+
+        getTestGlobalCommitter(DeltaSinkTestUtils.TEST_ROW_TYPE)
+            .commit(DeltaSinkTestUtils.globalCommittablesToCommitRequests(ckpt1Global));
+        deltaLog.update();
+        long versionAfterCkpt1 = deltaLog.snapshot().getVersion();
+
+        // Checkpoint-2 files have NEW random paths — not yet committed to the Delta log.
+        List<DeltaCommittable> ckpt2 = DeltaSinkTestUtils.getListOfDeltaCommittables(3, 2L);
+
+        // WHEN: recovery sends both checkpoint-1 (duplicate) and checkpoint-2 (new) together.
+        List<DeltaCommittable> mixed = new ArrayList<>(ckpt1);
+        mixed.addAll(ckpt2);
+        List<DeltaGlobalCommittable> mixedGlobal =
+            DeltaSinkTestUtils.getListOfDeltaGlobalCommittables(mixed);
+
+        DeltaGlobalCommitter recoveryCommitter =
+            getTestGlobalCommitter(DeltaSinkTestUtils.TEST_ROW_TYPE);
+        recoveryCommitter.commit(
+            DeltaSinkTestUtils.globalCommittablesToCommitRequests(mixedGlobal));
+        deltaLog.update();
+
+        // THEN: exactly one new Delta version is created (for ckpt2 files only).
+        assertEquals(
+            versionAfterCkpt1 + 1,
+            deltaLog.snapshot().getVersion(),
+            "Partial deduplication: ckpt1 files must be filtered out; ckpt2 files must be "
+                + "committed in exactly one new Delta version."
+        );
+
+        // Ckpt1 file paths must appear in exactly ONE Delta version (the original — not again).
+        List<String> ckpt1Paths = ckpt1.stream()
+            .map(c -> c.getDeltaPendingFile().toAddFile().getPath())
+            .collect(Collectors.toList());
+
+        List<VersionLog> allVersionLogs = new ArrayList<>();
+        deltaLog.getChanges(0, true).forEachRemaining(allVersionLogs::add);
+
+        long versionsContainingCkpt1Files = allVersionLogs.stream()
+            .filter(vl -> vl.getActions().stream()
+                .filter(a -> a instanceof AddFile)
+                .map(a -> ((AddFile) a).getPath())
+                .anyMatch(ckpt1Paths::contains))
+            .count();
+
+        assertEquals(
+            1L,
+            versionsContainingCkpt1Files,
+            "Ckpt1 file paths must appear in exactly one Delta Log version — "
+                + "if deduplication is skipped they would appear in 2 versions (duplicate rows)."
+        );
+
+        // Ckpt2 file paths must appear in exactly ONE Delta version (the recovery commit).
+        List<String> ckpt2Paths = ckpt2.stream()
+            .map(c -> c.getDeltaPendingFile().toAddFile().getPath())
+            .collect(Collectors.toList());
+
+        long versionsContainingCkpt2Files = allVersionLogs.stream()
+            .filter(vl -> vl.getActions().stream()
+                .filter(a -> a instanceof AddFile)
+                .map(a -> ((AddFile) a).getPath())
+                .anyMatch(ckpt2Paths::contains))
+            .count();
+
+        assertEquals(
+            1L,
+            versionsContainingCkpt2Files,
+            "Ckpt2 file paths must appear in exactly one Delta Log version — "
+                + "if deduplication is too aggressive they would be silently dropped (data loss)."
+        );
+    }
+
+    // =========================================================================
+    // Violation Test 6: DeltaWriterBucketState appId preservation contract
+    // =========================================================================
+
+    /**
+     * Structural contract test for {@link DeltaWriterBucketState}: verifies that the {@code appId}
+     * round-trips through the state object without mutation.
+     *
+     * <p>{@link DeltaWriterBucketState} is the Flink state unit that carries the {@code appId}
+     * across checkpoint/savepoint boundaries via {@link SupportsWriterState}. If
+     * {@link DeltaWriterBucketState#getAppId()} returned a different or {@code null} value, the
+     * recovered {@code appId} would not match the original one, and the deduplication check in
+     * {@link DeltaGlobalCommitter} would fall through to the "normal run" path — re-committing
+     * already-written files and violating exactly-once semantics.
+     *
+     * <p>This is the low-level state contract underpinning Bug 2's fix.
+     */
+    @Test
+    public void testWriterBucketStatePreservesAppId_requiredForDeduplicationCorrectness() {
+        String expectedAppId = UUID.randomUUID().toString();
+        String bucketId = "test-bucket-id";
+
+        DeltaWriterBucketState state =
+            new DeltaWriterBucketState(bucketId, tablePath, expectedAppId);
+
+        assertEquals(
+            expectedAppId,
+            state.getAppId(),
+            "DeltaWriterBucketState must return the exact appId it was constructed with. "
+                + "Any mutation here would cause the recovered appId to differ from the original, "
+                + "making txnVersion(recoveredAppId) == -1 and bypassing deduplication."
+        );
+        assertEquals(
+            bucketId,
+            state.getBucketId(),
+            "BucketId must be preserved unchanged."
+        );
+        assertEquals(
+            tablePath,
+            state.getBucketPath(),
+            "BucketPath must be preserved unchanged."
         );
     }
 
