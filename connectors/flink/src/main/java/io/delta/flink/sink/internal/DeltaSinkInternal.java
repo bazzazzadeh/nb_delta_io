@@ -19,8 +19,9 @@
 package io.delta.flink.sink.internal;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
-import java.util.Optional;
 
 import io.delta.flink.sink.internal.committables.DeltaCommittable;
 import io.delta.flink.sink.internal.writer.DeltaWriter;
@@ -30,6 +31,7 @@ import org.apache.flink.api.connector.sink2.CommitterInitContext;
 import org.apache.flink.api.connector.sink2.Sink;
 import org.apache.flink.api.connector.sink2.SinkWriter;
 import org.apache.flink.api.connector.sink2.SupportsCommitter;
+import org.apache.flink.api.connector.sink2.SupportsWriterState;
 import org.apache.flink.api.connector.sink2.WriterInitContext;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.streaming.api.connector.sink2.CommittableMessage;
@@ -81,7 +83,8 @@ import static org.apache.flink.util.Preconditions.checkNotNull;
 public class DeltaSinkInternal<IN>
     implements Sink<IN>,
                SupportsCommitter<DeltaCommittable>,
-               SupportsPostCommitTopology<DeltaCommittable> {
+               SupportsPostCommitTopology<DeltaCommittable>,
+               SupportsWriterState<IN, DeltaWriterBucketState> {
 
     private static final Logger LOG = LoggerFactory.getLogger(DeltaSinkInternal.class);
 
@@ -131,6 +134,33 @@ public class DeltaSinkInternal<IN>
     }
 
     /**
+     * Restores a {@link DeltaWriter} from previously snapshotted writer states. This is the
+     * entry point called by Flink when recovering from a checkpoint or savepoint.
+     *
+     * <p>The {@code appId} is recovered from the first element of {@code states} (all writers in a
+     * parallel job share the same {@code appId}). If {@code states} is empty, a fresh {@code appId}
+     * is obtained from {@link DeltaSinkBuilder#getAppId()}, which should only happen on the very
+     * first job submission.
+     *
+     * @param context init context provided by Flink
+     * @param states  previously snapshotted {@link DeltaWriterBucketState} objects
+     * @return restored {@link DeltaWriter} initialised with the recovered state
+     * @throws IOException when the writer cannot be instantiated
+     */
+    @Override
+    public DeltaWriter<IN> restoreWriter(
+            WriterInitContext context,
+            Collection<DeltaWriterBucketState> states) throws IOException {
+        List<DeltaWriterBucketState> stateList = new ArrayList<>(states);
+        String appId = restoreOrCreateAppId(stateList);
+        long checkpointId = context.getRestoredCheckpointId().orElse(1L);
+        DeltaWriter<IN> writer = sinkBuilder.createWriter(context, appId, checkpointId);
+        writer.initializeState(stateList);
+        LOG.info("Restored writer from state for: appId={} checkpointId={}", appId, checkpointId);
+        return writer;
+    }
+
+    /**
      * Restores application's id snapshotted in any of the {@link DeltaWriter}s' states or gets new
      * one from the builder in case there is no previous states.
      * <p>
@@ -152,11 +182,11 @@ public class DeltaSinkInternal<IN>
         return states.get(0).getAppId();
     }
 
-    // @Override // Removed: Sink interface changed in Flink 2.0
-    public Optional<SimpleVersionedSerializer<DeltaWriterBucketState>>
+    @Override
+    public SimpleVersionedSerializer<DeltaWriterBucketState>
         getWriterStateSerializer() {
         try {
-            return Optional.of(sinkBuilder.getWriterStateSerializer());
+            return sinkBuilder.getWriterStateSerializer();
         } catch (IOException e) {
             throw new FlinkRuntimeException("Could not create writer state serializer.", e);
         }

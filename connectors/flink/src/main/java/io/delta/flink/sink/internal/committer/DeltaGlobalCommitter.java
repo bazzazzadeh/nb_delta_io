@@ -116,8 +116,6 @@ public class DeltaGlobalCommitter implements Committer<DeltaCommittable> {
      */
     private final transient DeltaLog deltaLog;
 
-    private transient boolean firstCommit = true;
-
     public DeltaGlobalCommitter(
             Configuration conf,
             Path basePath,
@@ -251,9 +249,7 @@ public class DeltaGlobalCommitter implements Committer<DeltaCommittable> {
         }
 
         long timeElapsed = System.nanoTime() - start;
-        LOG.info("Delta Log commit finished in {} ns, was first: {}",
-            timeElapsed, this.firstCommit);
-        this.firstCommit = false;
+        LOG.info("Delta Log commit finished in {} ns", timeElapsed);
     }
 
     /**
@@ -280,7 +276,7 @@ public class DeltaGlobalCommitter implements Committer<DeltaCommittable> {
 
         // Keep `lastCommittedTableVersion.get() < 0` as the second predicate in the OR statement
         // below since it is expensive and we should avoid computing it if possible.
-        if (!this.firstCommit || lastCommittedTableVersion.get() < 0) {
+        if (lastCommittedTableVersion.get() < 0) {
             // normal run
             return groupCommittablesByCheckpointInterval(globalCommittables);
         } else {

@@ -30,6 +30,7 @@ import io.delta.flink.sink.internal.DeltaBucketAssigner;
 import io.delta.flink.sink.internal.committables.DeltaCommittable;
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.connector.sink2.CommittingSinkWriter;
+import org.apache.flink.api.connector.sink2.StatefulSinkWriter;
 import org.apache.flink.connector.file.sink.writer.FileWriter;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.metrics.Counter;
@@ -70,7 +71,9 @@ import static org.apache.flink.util.Preconditions.checkState;
  *
  * @param <IN> The type of input elements.
  */
-public class DeltaWriter<IN> implements CommittingSinkWriter<IN, DeltaCommittable> {
+public class DeltaWriter<IN>
+    implements CommittingSinkWriter<IN, DeltaCommittable>,
+               StatefulSinkWriter<IN, DeltaWriterBucketState> {
     // Note: Flink 2.0 removed ProcessingTimeService - timing functionality needs refactoring
 
     private static final Logger LOG = LoggerFactory.getLogger(DeltaWriter.class);
@@ -236,8 +239,8 @@ public class DeltaWriter<IN> implements CommittingSinkWriter<IN, DeltaCommittabl
      * buckets as inactive). This behaviour is needed for delta-specific case when we want to retain
      * the same application id within all app restarts / recreation writers' states from snapshot.
      */
-    // @Override // Removed: SinkWriter interface changed in Flink 2.0
-    public List<DeltaWriterBucketState> snapshotState() {
+    @Override
+    public List<DeltaWriterBucketState> snapshotState(long checkpointId) throws IOException {
         checkState(bucketWriter != null, "sink has not been initialized");
 
         List<DeltaWriterBucketState> states = new ArrayList<>();

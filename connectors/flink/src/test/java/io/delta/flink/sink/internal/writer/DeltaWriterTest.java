@@ -112,7 +112,7 @@ public class DeltaWriterTest {
         // WHEN
         writeData(writer, testRows);
         writer.prepareCommit(false);
-        List<DeltaWriterBucketState> states = writer.snapshotState();
+        List<DeltaWriterBucketState> states = writer.snapshotState(1L);
         assertEquals(elementsCount, writer.getActiveBuckets().size());
         assertEquals(elementsCount, states.size());
 
@@ -134,11 +134,11 @@ public class DeltaWriterTest {
         // WHEN
         writeData(firstWriter, testRows);
         firstWriter.prepareCommit(false);
-        List<DeltaWriterBucketState> firstState = firstWriter.snapshotState();
+        List<DeltaWriterBucketState> firstState = firstWriter.snapshotState(1L);
 
         writeData(secondWriter, testRows);
         secondWriter.prepareCommit(false);
-        List<DeltaWriterBucketState> secondState = secondWriter.snapshotState();
+        List<DeltaWriterBucketState> secondState = secondWriter.snapshotState(1L);
 
         List<DeltaWriterBucketState> mergedState = new ArrayList<>();
         mergedState.addAll(firstState);
@@ -163,7 +163,7 @@ public class DeltaWriterTest {
         // WHEN
         writeData(writer, testRows);
         writer.prepareCommit(false);
-        writer.snapshotState();
+        writer.snapshotState(1L);
         assertEquals(elementsCount, writer.getActiveBuckets().size());
 
         // No more records and another call to prepareCommit will make the bucket inactive
