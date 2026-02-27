@@ -282,7 +282,8 @@ public class DeltaGlobalCommitter implements Committer<DeltaCommittable> {
         } else {
             // processing recovery, deduplication on recovered committables.
             Collection<CheckpointData> deDuplicateData =
-                deduplicateFiles(globalCommittables, deltaLog, lastCommittedTableVersion.get());
+                deduplicateFiles(
+                    appId, globalCommittables, deltaLog, lastCommittedTableVersion.get());
 
             return groupCommittablesByCheckpointInterval(deDuplicateData);
         }
@@ -292,12 +293,20 @@ public class DeltaGlobalCommitter implements Committer<DeltaCommittable> {
      * Filters the given list of globalCommittables to exclude any committables already present in
      * the delta log.
      *
+     * <p>Only Delta versions that were committed by <em>this</em> application (i.e. versions
+     * whose {@link SetTransaction#getAppId()} equals {@code appId}) are considered during the
+     * deduplication scan.  Versions written by concurrent writers with a different {@code appId}
+     * are intentionally ignored: the files they contain must not cause our job's files to be
+     * silently dropped, as that would violate the at-least-once delivery guarantee.
+     *
+     * @param appId              unique identifier of this Flink application.
      * @param globalCommittables {@link DeltaGlobalCommittable} to deduplicate.
-     * @param deltaLog {@link DeltaLog} instance used for deduplication check.
-     * @param tableVersion Delta table version to get changes from.
-     * @return collection of {@link CheckpointData}
+     * @param deltaLog           {@link DeltaLog} instance used for deduplication check.
+     * @param tableVersion       Delta table version to start scanning changes from.
+     * @return collection of {@link CheckpointData} that still need to be committed.
      */
     private Collection<CheckpointData> deduplicateFiles(
+            String appId,
             List<DeltaGlobalCommittable> globalCommittables,
             DeltaLog deltaLog,
             long tableVersion) {
@@ -336,21 +345,38 @@ public class DeltaGlobalCommitter implements Committer<DeltaCommittable> {
         StringJoiner duplicatedFiles = new StringJoiner(", ");
         while (changes.hasNext()) {
             VersionLog versionLog = changes.next();
+
+            // Collect all actions for this version so we can inspect the SetTransaction
+            // before deciding whether to remove any AddFile entries from our commit map.
+            List<Action> versionActions = new ArrayList<>();
             try (CloseableIterator<Action> actionsIterator = versionLog.getActionsIterator()) {
-                actionsIterator.forEachRemaining(action -> {
-                    if (action instanceof AddFile) {
-                        CheckpointData remove =
-                            filePathToActionMap.remove(((AddFile) action).getPath());
-                        if (remove != null) {
-                            // this AddFile has already been committed to the delta log.
-                            duplicatedFiles.add(remove.addFile.getPath());
-                        }
-                    }
-                });
+                actionsIterator.forEachRemaining(versionActions::add);
             } catch (IOException e) {
                 throw new RuntimeException(
                     String.format("Exception in Delta Sink, during iterating over Delta table "
                     + "changes for table path {%s}", deltaLog.getPath().toUri().toString()), e);
+            }
+
+            // Only deduplicate against versions that were committed by OUR appId.
+            // Versions written by concurrent writers (different appId) must be ignored:
+            // their AddFile entries must never cause our job's files to be silently dropped.
+            boolean committedByUs = versionActions.stream()
+                .filter(a -> a instanceof SetTransaction)
+                .anyMatch(a -> appId.equals(((SetTransaction) a).getAppId()));
+
+            if (!committedByUs) {
+                continue;
+            }
+
+            for (Action action : versionActions) {
+                if (action instanceof AddFile) {
+                    CheckpointData remove =
+                        filePathToActionMap.remove(((AddFile) action).getPath());
+                    if (remove != null) {
+                        // this AddFile has already been committed to the delta log by our job.
+                        duplicatedFiles.add(remove.addFile.getPath());
+                    }
+                }
             }
         }
 

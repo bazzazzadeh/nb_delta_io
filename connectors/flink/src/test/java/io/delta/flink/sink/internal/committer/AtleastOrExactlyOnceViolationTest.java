@@ -505,26 +505,24 @@ public class AtleastOrExactlyOnceViolationTest {
     }
 
     // =========================================================================
-    // At-Least-Once Violation: over-aggressive deduplication drops new files
+    // At-Least-Once Regression: appId-scoped deduplication protects new files
     // =========================================================================
 
     /**
-     * Demonstrates an <em>at-least-once</em> guarantee violation caused by over-aggressive
-     * deduplication in {@link DeltaGlobalCommitter#deduplicateFiles}.
+     * Regression test confirming that the at-least-once guarantee is NOT violated when a
+     * concurrent writer (different {@code appId}) commits files whose paths coincide with files
+     * that our Flink job needs to commit.
      *
-     * <p><b>Root cause:</b> {@code deduplicateFiles} scans ALL {@link AddFile} actions in the
-     * Delta log since {@code txnVersion(appId)}, regardless of <em>which application</em>
-     * committed those files.  If a concurrent writer using a <em>different</em> {@code appId}
-     * happens to have written files whose paths coincide with files that our job needs to commit
-     * for the very first time, those files are silently removed from the commit map and are never
-     * written to the Delta table.  {@code signalAlreadyCommitted()} is then called for every
-     * request unconditionally, so Flink considers the commit successful.  The data is
-     * permanently lost.
+     * <p><b>Fixed root cause:</b> Previously, {@code deduplicateFiles} removed ANY
+     * {@link AddFile} from the commit map whose path appeared anywhere in the Delta log since
+     * {@code txnVersion(appId)}, regardless of which application committed it.  This caused
+     * files written by concurrent writers to silently shadow our job's new files, dropping them
+     * permanently.
      *
-     * <p><b>The correct behaviour</b> would be to only remove files from the commit map when they
-     * appear in a Delta version that <em>also</em> contains a {@link io.delta.standalone.actions.SetTransaction}
-     * whose {@code appId} matches our own — i.e. only skip files that OUR job already committed,
-     * not files committed by any other writer.
+     * <p><b>The fix:</b> {@code deduplicateFiles} now only removes files from the commit map
+     * when they appear in a Delta version that <em>also</em> contains a
+     * {@link io.delta.standalone.actions.SetTransaction} whose {@code appId} matches our own.
+     * Files committed by other writers are completely ignored during deduplication.
      *
      * <p><b>Scenario:</b>
      * <ol>
@@ -533,20 +531,20 @@ public class AtleastOrExactlyOnceViolationTest {
      *   <li>A concurrent writer using a <em>different</em> {@code appId} commits files with
      *       paths P3, P4 → Delta version V2.</li>
      *   <li>Recovery: {@code TEST_APP_ID} attempts to commit checkpoint-2 using the <em>same</em>
-     *       paths P3, P4 (representing new, not-yet-committed data).</li>
+     *       paths P3, P4 (representing new, not-yet-committed data for our job).</li>
      *   <li>{@code txnVersion(TEST_APP_ID) ≥ 0} → deduplication runs, scanning from V1.</li>
-     *   <li>The scan finds P3, P4 in V2 (written by the concurrent writer) and removes them
-     *       from the commit map.</li>
-     *   <li>The commit map is now empty; nothing is written for checkpoint-2.</li>
-     *   <li>The Delta table version does not advance → checkpoint-2 data is permanently lost.</li>
+     *   <li>The scan finds P3, P4 in V2, but V2 belongs to the concurrent writer — <em>not</em>
+     *       to {@code TEST_APP_ID} — so they are NOT removed from the commit map.</li>
+     *   <li>The commit map still contains P3, P4 → {@code doCommit()} writes them → Delta V3
+     *       is created under {@code TEST_APP_ID}.</li>
      * </ol>
      *
-     * <p>This test <b>passes</b> because the violation IS observable: the Delta table version does
-     * not advance after the checkpoint-2 commit attempt, proving that the at-least-once guarantee
-     * is broken.
+     * <p>This test <b>passes</b> when the fix is in place: the Delta table version advances
+     * after the checkpoint-2 commit, and the colliding paths appear in exactly two Delta
+     * versions — V2 (written by the concurrent writer) and V3 (written by our ckpt-2).
      */
     @Test
-    public void testAtLeastOnceViolation_concurrentWriterPathCollisionCausesDataLoss()
+    public void testAtLeastOnceGuaranteeHolds_concurrentWriterPathCollisionDoesNotCauseDataLoss()
             throws Exception {
         // GIVEN: initialise a Delta table.
         DeltaTestUtils.initTestForNonPartitionedTable(tablePath.getPath());
@@ -591,9 +589,9 @@ public class AtleastOrExactlyOnceViolationTest {
         String testAppId = xCkpt1.get(0).getAppId();
 
         // Step 3 — TEST_APP_ID attempts to commit ckpt-2 whose files have the SAME paths as
-        // appId Y's files (path collision).  In production this could arise from deterministic
-        // file naming, a path-generation bug, or any scenario that reuses a path that already
-        // exists in the table written by another writer.
+        // appId Y's files (path collision).  With the fix in place, deduplicateFiles() skips
+        // V2 (appId Y's version) entirely because it does not contain a SetTransaction for
+        // TEST_APP_ID.  The commit map retains P3 and P4, and doCommit() writes them.
         List<DeltaCommittable> xCkpt2 = new ArrayList<>();
         for (DeltaCommittable c : yCkpt1Raw) {
             xCkpt2.add(new DeltaCommittable(c.getDeltaPendingFile(), testAppId, 2L));
@@ -601,29 +599,28 @@ public class AtleastOrExactlyOnceViolationTest {
 
         // WHEN: TEST_APP_ID commits ckpt-2.
         // txnVersion(TEST_APP_ID) = versionAfterXCkpt1 >= 0  → deduplication branch.
-        // getChanges(versionAfterXCkpt1, true) scans all versions since V1, which includes V2
-        // (appId Y's commit).  Paths P3, P4 are found in V2 and removed from the commit map.
-        // The map is now empty → doCommit() is never called → no Delta version is written.
-        // signalAlreadyCommitted() is still called for every request → Flink sees "success".
+        // getChanges(versionAfterXCkpt1, true) scans V1 and V2.
+        // V1: SetTransaction(TEST_APP_ID) present → scan AddFiles; F1, F2 not in map → no removal.
+        // V2: SetTransaction(appId-Y) — NOT our appId → skip entirely.
+        // Map still has P3, P4 → doCommit() runs → Delta V3 created.
         getTestGlobalCommitter(DeltaSinkTestUtils.TEST_ROW_TYPE)
             .commit(DeltaSinkTestUtils.globalCommittablesToCommitRequests(
                 DeltaSinkTestUtils.getListOfDeltaGlobalCommittables(xCkpt2)));
         deltaLog.update();
 
-        // THEN — at-least-once guarantee is VIOLATED.
-        // The Delta table version must NOT have advanced: ckpt-2 data was silently dropped.
+        // THEN — at-least-once guarantee IS upheld.
+        // The Delta table version MUST have advanced: ckpt-2 data was committed successfully.
         long versionAfterXCkpt2 = deltaLog.snapshot().getVersion();
-        assertEquals(
-            versionAfterYCkpt1,
-            versionAfterXCkpt2,
-            "At-least-once violation: TEST_APP_ID ckpt-2 files were silently dropped because "
-                + "deduplicateFiles() found the same paths in a version committed by a DIFFERENT "
-                + "appId (Y).  The Delta table version did not advance, meaning ckpt-2 data was "
-                + "permanently lost even though Flink received signalAlreadyCommitted()."
+        assertTrue(
+            versionAfterXCkpt2 > versionAfterYCkpt1,
+            "At-least-once fix verified: TEST_APP_ID ckpt-2 files were committed despite the "
+                + "path collision with appId Y's files.  deduplicateFiles() correctly skipped "
+                + "V2 because it belongs to a different appId, so P3 and P4 were retained in "
+                + "the commit map and written to Delta version " + versionAfterXCkpt2 + "."
         );
 
-        // Confirm data loss: the colliding paths appear in exactly ONE Delta version — the one
-        // written by appId Y.  There is no version committed by TEST_APP_ID's ckpt-2.
+        // Confirm ckpt-2 was written: the colliding paths must appear in EXACTLY TWO Delta
+        // versions — V2 (written by appId Y) and V3 (written by TEST_APP_ID's ckpt-2).
         List<VersionLog> allVersionLogs = new ArrayList<>();
         deltaLog.getChanges(0, true).forEachRemaining(allVersionLogs::add);
 
@@ -635,14 +632,12 @@ public class AtleastOrExactlyOnceViolationTest {
             .count();
 
         assertEquals(
-            1L,
+            2L,
             versionsContainingCollidingPaths,
-            "At-least-once violation confirmed: the colliding file paths appear in exactly one "
-                + "Delta version (" + versionsContainingCollidingPaths + " found) — the one "
-                + "written by appId Y.  TEST_APP_ID's ckpt-2 data was never committed because "
-                + "deduplicateFiles() does not distinguish between files committed by different "
-                + "appIds: it removes ANY file path found in the Delta log since txnVersion, "
-                + "not just files committed by OUR appId."
+            "At-least-once fix confirmed: the colliding file paths appear in exactly two Delta "
+                + "versions — one written by appId Y (V2) and one written by TEST_APP_ID's "
+                + "ckpt-2 (V3).  deduplicateFiles() no longer drops files whose paths appear "
+                + "in versions committed by other appIds."
         );
     }
 

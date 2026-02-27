@@ -181,46 +181,32 @@ belongs to a Delta version that **also** contains a `SetTransaction` for **our o
 
 ---
 
-## The Correct Fix
+## The Fix (Applied)
 
-Before removing a file path from the commit map, check whether the version being scanned was
-committed by our own `appId`.  Concretely, a version should only cause removals if it contains a
-`SetTransaction` whose `appId` field equals the `appId` of the Flink job:
+Before removing any `AddFile` from the commit map, the scan now checks whether the version being
+scanned was committed by **our own `appId`**.  Concretely, a version causes removals only if it
+contains a `SetTransaction` whose `appId` field equals the Flink job's `appId`:
 
 ```java
-while (changes.hasNext()) {
-    VersionLog versionLog = changes.next();
-    List<Action> actions = new ArrayList<>();
-    try (CloseableIterator<Action> it = versionLog.getActionsIterator()) {
-        it.forEachRemaining(actions::add);
-    }
+boolean committedByUs = versionActions.stream()
+    .filter(a -> a instanceof SetTransaction)
+    .anyMatch(a -> appId.equals(((SetTransaction) a).getAppId()));
 
-    // Only deduplicate against versions committed by OUR appId.
-    boolean committedByUs = actions.stream()
-        .filter(a -> a instanceof SetTransaction)
-        .map(a -> ((SetTransaction) a).getAppId())
-        .anyMatch(appId::equals);
-
-    if (committedByUs) {
-        for (Action action : actions) {
-            if (action instanceof AddFile) {
-                filePathToActionMap.remove(((AddFile) action).getPath());
-            }
-        }
-    }
+if (!committedByUs) {
+    continue;
 }
 ```
 
 With this fix:
-- At T6 above, V2 contains `SetTransaction(appId-Y, V2)`.  `appId-Y != TEST_APP_ID` → no
-  removals from the commit map.
+- At T6 above, V2 contains `SetTransaction(appId-Y, V2)`.  `appId-Y != TEST_APP_ID` → skip V2,
+  no removals from the commit map.
 - The map still contains F3 and F4 after the scan.
 - `doCommit()` writes them → Delta log advances to V3 under `TEST_APP_ID`.
 - At-least-once is restored.
 
 ---
 
-## Observable Symptoms (Without the Fix)
+## Observable Symptoms (Before the Fix)
 
 - The Delta table version does **not** advance after a recovery commit, even though the global
   committer returns successfully.
@@ -234,20 +220,11 @@ With this fix:
 
 ---
 
-## Test Coverage
+## Status
 
-`ExactlyOnceViolationTest.java` — test 7:
-
-```
-testAtLeastOnceViolation_concurrentWriterPathCollisionCausesDataLoss
-```
-
-This test reproduces the exact scenario above and **passes** (PASS = the violation IS
-observable):
-
-1. Commits checkpoint-1 under `TEST_APP_ID` → establishes `txnVersion >= 0`.
-2. Commits files with paths P3, P4 under `appId-Y` → Delta V2.
-3. Attempts to commit checkpoint-2 under `TEST_APP_ID` with the same paths P3, P4.
-4. Asserts that the Delta table version did **not** advance (V2 == V_after_ckpt2).
-5. Asserts that the colliding paths appear in exactly **one** Delta version (Y's commit, not
-   ours).
+**Fixed.** The fix has been applied to
+`connectors/flink/src/main/java/io/delta/flink/sink/internal/committer/DeltaGlobalCommitter.java`
+in `deduplicateFiles()`.  The regression test
+`testAtLeastOnceGuaranteeHolds_concurrentWriterPathCollisionDoesNotCauseDataLoss` in
+`AtleastOrExactlyOnceViolationTest.java` confirms the fix: the Delta table version advances and
+the colliding paths appear in two versions (the concurrent writer's and our ckpt-2's).

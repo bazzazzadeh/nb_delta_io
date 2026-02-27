@@ -50,7 +50,7 @@ All 7 pass. Here is what each "PASS" actually means.
 | 4 | `testManyRecoveryCommitsOnSameInstance_allDeduplicated` | Delta table version did NOT advance on any of 5 consecutive recovery commits on the same instance | Fix for Bug 1 holds across N > 2 calls |
 | 5 | `testPartialDeduplication_newFilesCommitted_alreadyCommittedFilesFiltered` | Checkpoint-1 files appear in exactly 1 version; checkpoint-2 files appear in exactly 1 version | Partial deduplication is correct: no duplicates, no data loss |
 | 6 | `testWriterBucketStatePreservesAppId_requiredForDeduplicationCorrectness` | `DeltaWriterBucketState.getAppId()` returns the exact value it was constructed with | The state carrier contract that underpins Bug 2's fix holds |
-| 7 | `testAtLeastOnceViolation_concurrentWriterPathCollisionCausesDataLoss` | Delta table version did NOT advance after checkpoint-2 commit; colliding paths appear in exactly 1 version (written by the concurrent writer, not TEST_APP_ID) | The at-least-once violation IS real and observable |
+| 7 | `testAtLeastOnceGuaranteeHolds_concurrentWriterPathCollisionDoesNotCauseDataLoss` | Delta table version DID advance after checkpoint-2 commit; colliding paths appear in exactly 2 versions (Y's commit AND our ckpt-2) | The at-least-once fix is in place: concurrent writer paths no longer shadow our files |
 
 ---
 
@@ -65,42 +65,37 @@ assertions are *"the violation occurred"*. Therefore:
 
 ---
 
-## Test 7 — At-Least-Once Violation (New)
+## Test 7 — At-Least-Once Fix (Regression Test)
 
-Test 7 exposes a **separate, unfixed vulnerability** in `DeltaGlobalCommitter.deduplicateFiles()`:
-the deduplication scan removes ANY `AddFile` from the commit map whose path appears anywhere in
-`deltaLog.getChanges(txnVersion, true)`, **regardless of which `appId` committed those files**.
+Test 7 is a **regression test** confirming that the at-least-once vulnerability in
+`DeltaGlobalCommitter.deduplicateFiles()` has been fixed.
 
-**Root cause:** If a concurrent writer using a different `appId` commits files whose paths
-coincide with files our job needs to commit for a new checkpoint, `deduplicateFiles()` removes
-our files from the commit map. The commit map is left empty, `doCommit()` is never called, and
-`signalAlreadyCommitted()` is sent to Flink unconditionally — so Flink considers the commit
-successful. The checkpoint-2 data is permanently lost.
+**The fix** (applied to `DeltaGlobalCommitter.java`): before removing any `AddFile` from the
+commit map, `deduplicateFiles()` now checks whether the version being scanned was committed by
+**our own `appId`** (i.e. the version contains a `SetTransaction` whose `appId` matches the
+Flink job's `appId`).  Versions written by concurrent writers with a different `appId` are
+skipped entirely.
 
-**The fix (not yet applied)** would be: only remove files from the commit map when they appear in
-a Delta version that *also* contains a `SetTransaction` matching **our own `appId`** — i.e. skip
-only files that OUR job already committed, not files from any other writer.
+**PASS = the fix is in place**: the Delta table version advances after the checkpoint-2 commit,
+and the colliding file paths appear in two Delta versions — one written by the concurrent writer
+(V2) and one written by our ckpt-2 (V3).  Data is no longer lost.
 
-**PASS = the violation IS observable**: the Delta table version does not advance after the
-checkpoint-2 commit attempt, and the colliding file paths appear in exactly one version (the one
-written by the concurrent `appId Y`), confirming that TEST_APP_ID's checkpoint-2 data was
-silently dropped.
+**Previously** (before the fix): test 7 was a characterization test that asserted the violation
+IS observable (version did NOT advance).  After the fix the assertions were inverted to assert
+the correct behaviour.
 
 ---
 
 ## What the Test Suite Proves
 
-Tests 1, 2, 4, 5, and 6 together prove that **the fix is correctly implemented at the unit test
-level**:
+Tests 1, 2, 4, 5, 6, and 7 together prove that **both the exactly-once and at-least-once fixes
+are correctly implemented at the unit test level**:
 
 - Deduplication fires on every `commit()` call (not just the first).
 - `DeltaSinkInternal` structurally implements the interface Flink requires to preserve state.
 - `appId` is stored and retrieved correctly by `DeltaWriterBucketState`.
 - Partial deduplication correctly commits new files while filtering already-committed ones.
-
-Test 7 proves that **an additional at-least-once vulnerability remains unfixed**: over-aggressive
-deduplication that does not scope file removal to the committing `appId` can silently drop data
-when a concurrent writer uses the same file paths.
+- Concurrent writer paths are correctly ignored during deduplication — at-least-once is upheld.
 
 ---
 
