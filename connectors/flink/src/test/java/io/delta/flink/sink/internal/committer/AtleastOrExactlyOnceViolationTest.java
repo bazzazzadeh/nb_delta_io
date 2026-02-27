@@ -66,7 +66,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       preserves and restores the {@code appId} across savepoint/checkpoint restores.</li>
  * </ul>
  */
-public class ExactlyOnceViolationTest {
+public class AtleastOrExactlyOnceViolationTest {
 
     public static final TemporaryFolder TEMPORARY_FOLDER = new TemporaryFolder();
 
